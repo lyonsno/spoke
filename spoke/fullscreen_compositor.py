@@ -1731,6 +1731,8 @@ class FullScreenCompositor:
             source_display_seconds = getattr(self, "_latest_source_display_seconds", None)
             capture_received_seconds = self._last_capture_frame_at
             continuous_present = _wants_continuous_present(configs)
+            resume_needed = (getattr(self, "_awaiting_resume_frame", False)
+                             and not getattr(self, "_resume_frame_pending", False))
 
         resume_epoch = None
         try:
@@ -1740,6 +1742,7 @@ class FullScreenCompositor:
                 frame_generation == self._rendered_frame_generation
                 and config_generation == self._rendered_config_generation
                 and not continuous_present
+                and not resume_needed
             ):
                 with self._lock:
                     self._duplicate_frames += 1
@@ -2348,6 +2351,8 @@ class OverlayCompositorHost:
         current_state = None
         current_error = None
         with self._state_lock:
+            if not self._clients and not self._started and not self._start_pending:
+                self._capture_state = "idle"
             entry = self._clients.get(identity.client_id)
             if entry is None:
                 entry = {

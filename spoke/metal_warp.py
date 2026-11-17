@@ -983,13 +983,11 @@ class MetalWarpPipeline:
         in_w = input_texture.width()
         in_h = input_texture.height()
 
-        # Dimension mismatch = skip warp, just present
+        # No fresh pixels can be encoded into this drawable.
         if in_w != out_w or in_h != out_h or in_w <= 0 or in_h <= 0:
             for outcome in self._last_warp_dispatches_by_client.values():
                 outcome["skip_reason"] = "drawable_input_dimension_mismatch"
-            command_buffer = self._command_queue.commandBuffer()
-            _present_drawable(command_buffer, drawable, on_completed)
-            return True
+            return False
 
         needs_mip_texture = any(_shell_needs_mip_texture(config) for config in shell_configs)
 

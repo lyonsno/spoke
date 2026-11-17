@@ -656,6 +656,26 @@ def test_drawable_completion_is_async_and_reports_gpu_failure(queued_warp_pipeli
     assert finished == [True, False]
 
 
+@pytest.mark.parametrize("width,height", [(101, 50), (100, 51)])
+def test_mismatched_drawable_cannot_acknowledge_fresh_content(queued_warp_pipeline, width, height):
+    pipeline, drawable = queued_warp_pipeline
+    queue = pipeline._command_queue
+    original = queue.commandBuffer
+    handlers = []
+    def command_buffer():
+        value = original()
+        value.addCompletedHandler_ = handlers.append
+        return value
+    queue.commandBuffer = command_buffer
+    finished = []
+    assert not pipeline.warp_to_drawable(object(), drawable(), width=width, height=height,
+        shell_config={"center_x": 25.0, "center_y": 20.0,
+                      "content_width_points": 20.0, "content_height_points": 10.0},
+        on_completed=finished.append)
+    assert queue.command_buffers == []
+    assert handlers == [] and finished == []
+
+
 def test_multipass_prepares_blur_only_from_each_consumed_source(queued_warp_pipeline):
     pipeline, drawable = queued_warp_pipeline
     config = {"center_x": 25.0, "center_y": 20.0,

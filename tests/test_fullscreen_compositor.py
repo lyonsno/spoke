@@ -163,6 +163,81 @@ def test_warm_window_waits_for_current_gpu_completion_without_old_reveal(monkeyp
     assert window.setAlphaValue_.call_args.args == (1.0,)
 
 
+def test_retained_host_reopens_house_without_replaying_old_cancellation(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    # Keep this mocked consumer class out of later native UI imports.
+    spec = importlib.util.spec_from_file_location(
+        "spoke._house_reuse_contract", Path(__file__).parents[1] / "spoke/house_window.py")
+    house = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(house)
+    mod, screen, _, _, _, _, _, _, _ = _retained_compositor(monkeypatch)
+    registry = mod.OverlayCompositorRegistry()
+    host = registry.host_for_screen(screen)
+    first = host.register_client(_identity("popup", host.display_id),
+                                 window=_FakeWindow(99), content_view=object())
+    assert first.publish(_snapshot("popup"))
+    first.release()
+    host = registry.host_for_screen(screen)
+    shell = house.HouseWindowShell.alloc().init()
+    shell.visible = True
+    shell._panel = None
+    shell._shell_host = host
+    shell._shell_client_id = "popup"
+    shell._shell_registered = True
+    shell._shell_sidecars_registered = False
+    statuses, delivered = [], []
+    shell._shell_status = statuses.append
+    client = host.register_client(_identity("popup", host.display_id),
+        window=_FakeWindow(99), content_view=object(),
+        on_capture_state=lambda state, error: delivered.append({
+            "host": host, "state": state, "error": error}))
+    assert client.publish(_snapshot("popup"))
+    for payload in delivered:
+        shell.opticalShellCaptureStateChanged_(payload)
+    assert [payload["state"] for payload in delivered] == ["started"]
+    assert host.client_count == 1 and host._compositor._running
+    assert shell._shell_host is host and shell._shell_registered
+    assert "Native presentation; optical shell stopped" not in statuses
+
+
+def test_failed_warm_completion_retries_same_frame_then_reveals(monkeypatch):
+    from PyObjCTools import AppHelper
+    mod, screen, _, pipeline, _, _, _, _, _ = _retained_compositor(monkeypatch)
+    queued, completed = [], []
+    monkeypatch.setattr(AppHelper, "callAfter", lambda fn, *args: queued.append((fn, args)))
+    def render(*args, **kwargs):
+        completed.append(kwargs["on_completed"])
+        return True
+    pipeline.warp_to_drawable.side_effect = render
+    host = mod.OverlayCompositorRegistry().host_for_screen(screen)
+    def publish():
+        client = host.register_client(_identity("preview", host.display_id),
+                                      window=_FakeWindow(99), content_view=object())
+        assert client.publish(_snapshot("preview"))
+        return client
+    publish().release()
+    publish()
+    compositor = host._compositor
+    compositor.submit_iosurface("one-current-capture", width=1000, height=800)
+    compositor._on_display_link()
+    compositor._on_display_link()
+    assert pipeline.warp_to_drawable.call_count == 1
+    completed.pop()(False)
+    for fn, args in queued:
+        fn(*args)
+    queued.clear()
+    compositor._on_display_link()
+    assert pipeline.warp_to_drawable.call_count == 2, "failed warm frame was suppressed as duplicate"
+    completed.pop()(True)
+    for fn, args in queued:
+        fn(*args)
+    assert compositor._window.setAlphaValue_.call_args.args == (1.0,)
+    assert not compositor._awaiting_resume_frame
+    compositor._on_display_link()
+    assert pipeline.warp_to_drawable.call_count == 2
+
+
 def test_compositor_layer_matches_the_captured_display_color_space(monkeypatch):
     import importlib
     from unittest.mock import MagicMock
