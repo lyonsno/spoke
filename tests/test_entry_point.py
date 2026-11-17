@@ -47,6 +47,7 @@ class TestSingleInstanceGuard:
                 patch.object(main_module, "_LOCK_PATH", str(lock_path)), \
                 patch.object(main_module.os, "getpid", return_value=444), \
                 patch.object(main_module.os, "kill") as killed, \
+                patch.object(main_module, "_is_process_alive", return_value=True), \
                 patch("time.sleep", side_effect=lambda _: lock_path.write_text("222")):
             import pytest
             with pytest.raises(SystemExit) as exited:

@@ -54,28 +54,36 @@ def capture_display_seconds(sample_buffer, bridge):
         return None
 
 
-def _attach_presented_handler(drawable, callback):
-    method = getattr(drawable, "addPresentedHandler_", None)
+def _attach_native_object_handler(target, selector, callback):
+    method_name = selector.replace(":", "_")
+    method = getattr(target, method_name, None)
     if method is None:
-        raise RuntimeError("Drawable presentation observer unavailable")
+        raise RuntimeError(f"Native callback unavailable: {selector}")
     # Spoke loads Metal manually, rather than importing pyobjc-framework-Metal.
     # The SDK's MTLDrawablePresentedHandler is void (^)(id<MTLDrawable>).
     if hasattr(method, "__metadata__"):
         import objc
 
-        class_name = type(drawable).__name__.encode("ascii")
+        defining_class = getattr(method, "definingClass", type(target))
+        class_name = defining_class.__name__.encode("ascii")
+        selector_bytes = selector.encode("ascii")
+        key = (class_name, selector_bytes)
         with _metadata_lock:
-            if class_name not in _registered_drawable_classes:
+            if key not in _registered_drawable_classes:
                 objc.registerMetaDataForSelector(
-                    class_name, b"addPresentedHandler:",
+                    class_name, selector_bytes,
                     {"arguments": {2: {"callable": {
                         "retval": {"type": b"v"},
                         "arguments": {0: {"type": b"^v"}, 1: {"type": b"@"}},
                     }}}},
                 )
-                _registered_drawable_classes.add(class_name)
-        method = drawable.addPresentedHandler_
+                _registered_drawable_classes.add(key)
+        method = getattr(target, method_name)
     method(callback)
+
+
+def _attach_presented_handler(drawable, callback):
+    _attach_native_object_handler(drawable, "addPresentedHandler:", callback)
 
 
 class PresentationTiming:

@@ -86,9 +86,11 @@ def _make_fake_quartz():
 
     # Glow module (Core Animation / Quartz)
     q.CABasicAnimation = MagicMock()
+    q.CATransaction = MagicMock()
     q.CAGradientLayer = MagicMock()
     q.CALayer = MagicMock()
-    q.CAMediaTimingFunction = MagicMock()
+    q.CAMediaTimingFunction = types.SimpleNamespace(
+        functionWithName_=MagicMock(), functionWithControlPoints____=MagicMock())
     q.CAShapeLayer = MagicMock()
     q.kCAGravityCenter = "center"
     q.CGPathCreateWithRoundedRect = MagicMock(return_value=MagicMock())

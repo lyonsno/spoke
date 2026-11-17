@@ -35,7 +35,9 @@ from AppKit import (
     NSWindowStyleMaskNonactivatingPanel,
 )
 from Foundation import NSMakeRect, NSObject, NSTimer
-from Quartz import CAGradientLayer, CALayer, CAShapeLayer, CGPathCreateWithRoundedRect, CGAffineTransformIdentity
+from Quartz import (CABasicAnimation, CAMediaTimingFunction, CATransaction,
+                    CAGradientLayer, CALayer, CAShapeLayer,
+                    CGPathCreateWithRoundedRect, CGAffineTransformIdentity)
 
 from .dedup import ontology_term_spans
 
@@ -78,7 +80,6 @@ _EXPAND_UPWARD = _env_bool("SPOKE_PREVIEW_EXPAND_UPWARD", True)
 _FONT_SIZE = 16.0
 _FADE_IN_S = 0.4  # fast ease-in so the overlay feels ready as soon as it appears
 _FADE_OUT_S = 0.315  # 75% longer fade keeps the preview legible through fast handoff
-_FADE_STEPS = 12  # number of steps for manual fade animation
 _TYPEWRITER_INTERVAL = 0.02 / 0.75  # seconds between characters (~37.5 chars/sec)
 
 
@@ -440,9 +441,9 @@ class TranscriptionOverlay(NSObject):
         self._scroll_view: NSScrollView | None = None
         self._visible = False
         self._fade_timer: NSTimer | None = None
-        self._fade_step = 0
-        self._fade_from = 0.0
-        self._fade_direction = 0
+        self._fade_generation = 0
+        self._wrapper_view = None
+        self._content_view = None
         self._tray_mode = False
         self._operator_ping_token_visuals = []
         self._operator_ping_token_views: list[NSView] = []
@@ -901,7 +902,8 @@ class TranscriptionOverlay(NSObject):
         self._set_text_view_content("")
         self._content_view.layer().setBackgroundColor_(None)
         self._clear_fill_override(opacity=_BG_ALPHA_MIN)
-        self._window.setAlphaValue_(0.0)
+        self._set_pill_opacity(0.0)
+        self._window.setAlphaValue_(1.0)
 
         # Reset to default size (window includes feather margin)
         screen_frame = self._screen.frame()
@@ -931,15 +933,10 @@ class TranscriptionOverlay(NSObject):
         optics_done = time.perf_counter()
         self._window.orderFrontRegardless()
 
-        # Fade in using stepped timer
-        self._fade_step = 0
-        self._fade_from = 0.0
-        self._fade_target = 1.0
-        self._fade_direction = 1  # fading in
-        interval = _FADE_IN_S / _FADE_STEPS
-        self._fade_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            interval, self, "fadeStep:", None, True
-        )
+        self._animate_pill_opacity(1.0, _FADE_IN_S)
+        self._last_show_timing["fade_driver"] = "core_animation"
+        self._last_show_timing["native_fade_requested_ms"] = (
+            time.perf_counter() - started) * 1000.0
         finished = time.perf_counter()
         self._last_show_timing.update(
             layout_ms=(layout_done - started) * 1000.0,
@@ -981,57 +978,68 @@ class TranscriptionOverlay(NSObject):
         self._cancel_fade()
         self._cancel_typewriter()
         self._hide_and_release_preview_compositor_client()
+        self._set_pill_opacity(0.0)
         self._window.setAlphaValue_(0.0)
         self._window.orderOut_(None)
         logger.info("Overlay ordered out")
 
     def _start_fade_out(self, *, duration: float | None = None) -> None:
-        """Animate fade-out using a repeating timer for smooth steps."""
+        """Core Animation drives pixels; one timer only removes the finished window."""
+        self._animate_pill_opacity(0.0, duration if duration is not None else _FADE_OUT_S)
+
+    def _pill_opacity_layer(self):
+        view = self._wrapper_view or self._content_view
+        return view.layer() if view is not None else None
+
+    def _set_pill_opacity(self, opacity):
+        layer = self._pill_opacity_layer()
+        if layer is not None:
+            CATransaction.begin()
+            CATransaction.setDisableActions_(True)
+            layer.setOpacity_(float(opacity))
+            CATransaction.commit()
+
+    def _animate_pill_opacity(self, target, duration):
         self._cancel_fade()
-        self._fade_step = 0
-        self._fade_from = self._window.alphaValue()
-        self._fade_target = 0.0
-        self._fade_direction = -1  # fading out
-        fade_duration = duration if duration is not None else _FADE_OUT_S
-        interval = fade_duration / _FADE_STEPS
-        self._fade_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            interval, self, "fadeStep:", None, True
-        )
-
-    def fadeStep_(self, timer) -> None:
-        """One step of the fade animation."""
-        timing = getattr(self, "_last_show_timing", None)
-        if (timer is self._fade_timer and self._fade_direction == 1
-                and isinstance(timing, dict) and "first_fade_callback_ms" not in timing):
-            timing["first_fade_callback_ms"] = (
-                time.perf_counter() - self._show_started_at
-            ) * 1000.0
-        self._fade_step += 1
-        progress = self._fade_step / _FADE_STEPS
-
-        if self._fade_direction == 1:
-            # Fade in: ease-in (slow start, confident finish)
-            eased = progress * progress
-            alpha = eased
-        else:
-            # Fade out: ease-in (slow start, fast end)
-            eased = progress * progress
-            alpha = self._fade_from * (1.0 - eased)
-
-        self._window.setAlphaValue_(alpha)
-
-        if self._fade_step >= _FADE_STEPS:
-            self._cancel_fade()
-            if self._fade_direction == -1:
-                self._window.setAlphaValue_(0.0)
+        layer = self._pill_opacity_layer()
+        if layer is None:
+            self._window.setAlphaValue_(target)
+            if target == 0.0:
                 self._window.orderOut_(None)
-            else:
-                self._window.setAlphaValue_(1.0)
+            return
+        source = float(layer.opacity())
+        self._set_pill_opacity(target)
+        animation = CABasicAnimation.animationWithKeyPath_("opacity")
+        animation.setFromValue_(source)
+        animation.setToValue_(float(target))
+        animation.setDuration_(duration)
+        # x(t)=t, y(t)=t*t: the same quadratic curve as the former stepped fade.
+        animation.setTimingFunction_(
+            CAMediaTimingFunction.functionWithControlPoints____(1 / 3, 0.0, 2 / 3, 1 / 3))
+        layer.addAnimation_forKey_(animation, "spoke.preview.opacity")
+        if target == 0.0:
+            self._window.setIgnoresMouseEvents_(True)
+            self._fade_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                duration, self, "fadeComplete:", self._fade_generation, False)
+
+    def fadeComplete_(self, timer) -> None:
+        if timer is not self._fade_timer or timer.userInfo() != self._fade_generation:
+            return
+        self._fade_timer = None
+        self._window.setAlphaValue_(0.0)
+        self._window.orderOut_(None)
 
     def _cancel_fade(self) -> None:
         if self._fade_timer is not None:
             self._fade_timer.invalidate()
             self._fade_timer = None
+        self._fade_generation += 1
+        layer = self._pill_opacity_layer()
+        if layer is not None:
+            presentation = layer.presentationLayer()
+            if presentation is not None and layer.animationForKey_("spoke.preview.opacity") is not None:
+                self._set_pill_opacity(presentation.opacity())
+            layer.removeAnimationForKey_("spoke.preview.opacity")
 
     def _set_text_view_content(
         self,
@@ -1717,6 +1725,7 @@ class TranscriptionOverlay(NSObject):
 
         if visuals:
             self._visible = True
+            self._set_pill_opacity(1.0)
             self._window.setAlphaValue_(1.0)
             self._window.orderFrontRegardless()
 
@@ -1771,6 +1780,7 @@ class TranscriptionOverlay(NSObject):
         self._snap_text_contrast_to_fill(fill_rgb, alpha=0.88)
 
         self._visible = True
+        self._set_pill_opacity(1.0)
         self._window.setAlphaValue_(1.0)
         self._window.orderFrontRegardless()
         if not getattr(self, "_recovery_mode", False):
@@ -1855,6 +1865,7 @@ class TranscriptionOverlay(NSObject):
 
         # Show overlay
         self._visible = True
+        self._set_pill_opacity(1.0)
         self._window.setAlphaValue_(1.0)
         self._window.orderFrontRegardless()
 
@@ -2055,6 +2066,7 @@ class TranscriptionOverlay(NSObject):
 
         # Make overlay visible immediately (no fade-in for recovery)
         self._visible = True
+        self._set_pill_opacity(1.0)
         self._window.setAlphaValue_(1.0)
         self._window.orderFrontRegardless()
 

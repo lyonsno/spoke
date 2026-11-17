@@ -60,6 +60,19 @@ _WARP_EXTERIOR_MIX_WIDTH_POINTS = 40.0
 _TEMPORAL_BLEND_FACTOR = 0.25  # EMA blend: 25% new frame, 75% accumulator
 
 
+def _present_drawable(command_buffer, drawable, on_completed=None):
+    if on_completed is not None:
+        from .presentation_timing import _attach_native_object_handler
+        def completed(buffer):
+            try:
+                on_completed(int(buffer.status()) == 4)  # MTLCommandBufferStatusCompleted
+            except Exception:
+                logger.debug("Warp completion callback failed", exc_info=True)
+        _attach_native_object_handler(command_buffer, "addCompletedHandler:", completed)
+    command_buffer.presentDrawable_(drawable)
+    command_buffer.commit()
+
+
 def _warp_alias_mip_bias(scale_x: float, scale_y: float) -> float:
     """Return extra mip bias for strongly deformed warp regions.
 
@@ -922,7 +935,8 @@ class MetalWarpPipeline:
         """
         self._accum_generation += 1
 
-    def warp_to_drawable(self, input_surface, drawable, *, width, height, shell_config):
+    def warp_to_drawable(self, input_surface, drawable, *, width, height, shell_config,
+                         on_completed=None):
         """Run the warp and blit the result to a CAMetalLayer drawable.
 
         Returns True if the drawable was presented, False on failure.
@@ -974,8 +988,7 @@ class MetalWarpPipeline:
             for outcome in self._last_warp_dispatches_by_client.values():
                 outcome["skip_reason"] = "drawable_input_dimension_mismatch"
             command_buffer = self._command_queue.commandBuffer()
-            command_buffer.presentDrawable_(drawable)
-            command_buffer.commit()
+            _present_drawable(command_buffer, drawable, on_completed)
             return True
 
         needs_mip_texture = any(_shell_needs_mip_texture(config) for config in shell_configs)
@@ -1035,8 +1048,7 @@ class MetalWarpPipeline:
             if multipass_a is None or multipass_b is None:
                 for outcome in self._last_warp_dispatches_by_client.values():
                     outcome["skip_reason"] = "multipass_texture_unavailable"
-                command_buffer.presentDrawable_(drawable)
-                command_buffer.commit()
+                _present_drawable(command_buffer, drawable, on_completed)
                 return True
             current_source = output_texture
             for index, config in enumerate(shell_configs):
@@ -1144,8 +1156,7 @@ class MetalWarpPipeline:
 
                 if params_buffer is None:
                     self._last_warp_dispatches_by_client[str(active_config.get("client_id") or "")]["skip_reason"] = "parameter_buffer_unavailable"
-                    command_buffer.presentDrawable_(drawable)
-                    command_buffer.commit()
+                    _present_drawable(command_buffer, drawable, on_completed)
                     return True  # blit-only frame
 
                 encoder = command_buffer.computeCommandEncoder()
@@ -1179,8 +1190,7 @@ class MetalWarpPipeline:
         for outcome in self._last_warp_dispatches_by_client.values():
             if outcome["dispatch_count"] > 0:
                 outcome["composited_to_drawable_texture"] = True
-        command_buffer.presentDrawable_(drawable)
-        command_buffer.commit()
+        _present_drawable(command_buffer, drawable, on_completed)
         return True
 
     @property
@@ -1430,11 +1440,15 @@ def _start_display_link(dl_ref: ctypes.c_void_p) -> None:
         raise RuntimeError(f"CVDisplayLinkStart failed: {err}")
 
 
-def _stop_display_link(dl_ref: ctypes.c_void_p) -> None:
+def _pause_display_link(dl_ref: ctypes.c_void_p) -> None:
     cv = _get_cv_lib()
     cv.CVDisplayLinkStop.argtypes = [ctypes.c_void_p]
     cv.CVDisplayLinkStop.restype = ctypes.c_int32
     cv.CVDisplayLinkStop(dl_ref)
+
+
+def _stop_display_link(dl_ref: ctypes.c_void_p) -> None:
+    _pause_display_link(dl_ref)
     # Release callback reference
     _active_callbacks.pop(dl_ref.value, None)
 

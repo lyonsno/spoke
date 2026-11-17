@@ -41,6 +41,9 @@ class _FakeWindow:
     def orderFrontRegardless(self):
         self.ordered_front = True
 
+    def setIgnoresMouseEvents_(self, ignored):
+        self.ignores_mouse_events = ignored
+
 
 class _FakeView:
     def __init__(self, frame):
@@ -139,7 +142,7 @@ class _FakeLayer:
         self._mask = None
         self._path = None
         self._background_color = None
-        self._opacity = None
+        self._opacity = 1.0
         self.animations = []
 
     def setFrame_(self, frame):
@@ -176,6 +179,15 @@ class _FakeLayer:
     def addAnimation_forKey_(self, animation, key):
         self.animations.append((key, animation))
 
+    def removeAnimationForKey_(self, key):
+        self.animations = [(name, value) for name, value in self.animations if name != key]
+
+    def animationForKey_(self, key):
+        return next((value for name, value in self.animations if name == key), None)
+
+    def presentationLayer(self):
+        return None
+
 
 class _FakeScrollView:
     def __init__(self, frame, text_view, y_offset):
@@ -209,6 +221,56 @@ def _import_overlay(mock_pyobjc):
     mod = importlib.import_module("spoke.overlay")
     mod._start_overlay_fill_worker = lambda work: work()
     return mod
+
+
+def _prepared_native_fade(mod, monkeypatch):
+    monkeypatch.setattr(mod, "NSMakeRect", _make_rect)
+    overlay = mod.TranscriptionOverlay.alloc().initWithScreen_(_FakeScreen())
+    overlay._window = _FakeWindow()
+    overlay._content_view = _FakeView(_make_rect(0, 0, 680, 160))
+    overlay._text_view = _FakeTextView(_make_rect(0, 0, 680, 160), "")
+    overlay._scroll_view = _FakeScrollView(_make_rect(0, 0, 680, 160), overlay._text_view, 0)
+    root = MagicMock()
+    root.opacity.return_value = 1.0
+    root.setOpacity_.side_effect = lambda value: setattr(root.opacity, "return_value", float(value))
+    root.presentationLayer.return_value = None
+    overlay._wrapper_view = SimpleNamespace(layer=lambda: root)
+    animation = MagicMock()
+    monkeypatch.setattr(mod, "CABasicAnimation", SimpleNamespace(
+        animationWithKeyPath_=lambda key: animation), raising=False)
+    return overlay, root, animation
+
+
+def test_pill_entrance_uses_native_opacity_not_repeating_python_steps(mock_pyobjc, monkeypatch):
+    mod = _import_overlay(mock_pyobjc)
+    overlay, root, animation = _prepared_native_fade(mod, monkeypatch)
+    overlay.show()
+    assert overlay._fade_timer is None, "entrance still waits for repeating Python fade callbacks"
+    animation.setFromValue_.assert_called_once_with(0.0)
+    animation.setToValue_.assert_called_once_with(1.0)
+    animation.setDuration_.assert_called_once_with(mod._FADE_IN_S)
+    mod.CAMediaTimingFunction.functionWithControlPoints____.assert_called_once_with(
+        1 / 3, 0.0, 2 / 3, 1 / 3)
+    root.addAnimation_forKey_.assert_called_once_with(animation, "spoke.preview.opacity")
+    assert overlay._window.alpha == 1.0
+
+
+def test_native_fade_reversal_samples_presentation_opacity(mock_pyobjc, monkeypatch):
+    mod = _import_overlay(mock_pyobjc)
+    overlay, root, animation = _prepared_native_fade(mod, monkeypatch)
+    overlay._window.alphaValue = lambda: 1.0
+    root.presentationLayer.return_value = SimpleNamespace(opacity=lambda: 0.25)
+    overlay._start_fade_out(duration=0.7)
+    animation.setFromValue_.assert_called_once_with(0.25)
+    animation.setToValue_.assert_called_once_with(0.0)
+    animation.setDuration_.assert_called_once_with(0.7)
+
+
+def test_immediate_tray_restores_entire_wrapper_opacity(mock_pyobjc, monkeypatch):
+    mod = _import_overlay(mock_pyobjc)
+    overlay, root, _ = _prepared_native_fade(mod, monkeypatch)
+    overlay.show_tray("retained")
+    root.setOpacity_.assert_called_with(1.0)
 
 
 def test_recording_show_cancels_prior_notice(mock_pyobjc, monkeypatch):
@@ -250,11 +312,11 @@ def test_show_attributes_sync_optics_cost_and_keeps_plain_pill_on_failure(
     assert overlay._last_show_timing["optics_ms"] == pytest.approx(250)
     assert overlay._last_show_timing["total_ms"] == pytest.approx(250)
     assert overlay._last_show_timing["optics_status"] == ("failed" if optics_fails else "published")
-    now[0] += 0.75
-    overlay.fadeStep_(overlay._fade_timer)
-    assert overlay._last_show_timing["first_fade_callback_ms"] == pytest.approx(1000)
+    assert overlay._last_show_timing["native_fade_requested_ms"] == pytest.approx(250)
+    assert overlay._last_show_timing["fade_driver"] == "core_animation"
+    assert overlay._fade_timer is None
     assert overlay._last_show_timing["show_generation"] == 1
-    assert overlay._window.alpha == pytest.approx(1 / 144)
+    assert overlay._window.alpha == 1.0
 
 
 def test_expired_notice_callback_cannot_hide_new_recording(mock_pyobjc):

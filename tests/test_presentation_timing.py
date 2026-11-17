@@ -126,3 +126,23 @@ def test_installed_pyobjc_accepts_one_argument_presented_block():
     drawable.callback(drawable)
     assert records[-1]["outcome"] == "displayed"
     assert timing.snapshot()["avg_source_age_ms"] == pytest.approx(10)
+
+
+def test_installed_pyobjc_registers_inherited_block_on_defining_class():
+    objc = pytest.importorskip("objc")
+    from Foundation import NSObject
+    from spoke.presentation_timing import _attach_native_object_handler
+
+    class SpokeCompletionBlockBase1117(NSObject):
+        @objc.typedSelector(b"v@:@?")
+        def addCompletedHandler_(self, callback):
+            self.callback = callback
+
+    class SpokeCompletionBlockChild1117(SpokeCompletionBlockBase1117):
+        pass
+
+    target = SpokeCompletionBlockChild1117.new()
+    received = []
+    _attach_native_object_handler(target, "addCompletedHandler:", received.append)
+    target.callback(target)
+    assert received == [target]

@@ -24,6 +24,145 @@ class _FakeWindow:
         return self._window_number
 
 
+def _retained_compositor(monkeypatch):
+    from unittest.mock import MagicMock
+    import spoke.fullscreen_compositor as mod
+    import spoke.metal_warp as metal
+    import AppKit
+    pipeline = MagicMock()
+    monkeypatch.setattr(metal, "get_metal_warp_pipeline", lambda: pipeline)
+    windows, layers, links, paused, disposed = [], [], [], [], []
+    def window(*args):
+        value = MagicMock()
+        value.windowNumber.return_value = len(windows) + 1000
+        windows.append(value)
+        return value
+    def layer():
+        value = MagicMock()
+        layers.append(value)
+        return value
+    monkeypatch.setattr(AppKit.NSWindow.alloc(), "initWithContentRect_styleMask_backing_defer_", window)
+    monkeypatch.setattr(mod.objc, "lookUpClass", lambda name: SimpleNamespace(
+        alloc=lambda: SimpleNamespace(init=layer)), raising=False)
+    def link(callback):
+        value = object()
+        links.append(value)
+        return value
+    monkeypatch.setattr(metal, "_create_display_link", link)
+    monkeypatch.setattr(metal, "_start_display_link", lambda value: None)
+    monkeypatch.setattr(metal, "_pause_display_link", paused.append, raising=False)
+    monkeypatch.setattr(metal, "_stop_display_link", disposed.append)
+    monkeypatch.setattr(mod.FullScreenCompositor, "_start_capture_async",
+                        lambda self, on_capture_state=None: on_capture_state("started", None))
+    dimensions = {"width": 1000, "scale": 2}
+    screen = SimpleNamespace(
+        frame=lambda: SimpleNamespace(origin=SimpleNamespace(x=0, y=0),
+            size=SimpleNamespace(width=dimensions["width"], height=800)),
+        backingScaleFactor=lambda: dimensions["scale"],
+    )
+    return mod, screen, dimensions, pipeline, windows, layers, links, paused, disposed
+
+
+def test_last_client_release_retains_inactive_presentation_and_reacquires_it(monkeypatch):
+    mod, screen, _, _, windows, layers, links, paused, disposed = _retained_compositor(monkeypatch)
+    registry = mod.OverlayCompositorRegistry()
+    host = registry.host_for_screen(screen)
+    def publish():
+        client = host.register_client(_identity("preview", host.display_id),
+                                      window=_FakeWindow(99), content_view=object())
+        assert client.publish(_snapshot("preview"))
+        return client
+    first = publish()
+    compositor = host._compositor
+    window, layer, display_link = compositor._window, compositor._metal_layer, compositor._display_link
+    compositor._latest_iosurface = object()
+    compositor._latest_pixel_buffer = object()
+    first.release()
+    assert compositor._window is window, "last release destroyed the reusable window"
+    assert compositor._metal_layer is layer
+    assert compositor._display_link is display_link
+    assert not compositor._running
+    assert compositor._latest_iosurface is compositor._latest_pixel_buffer is None
+    window.orderOut_.assert_called()
+    assert paused == [display_link] and disposed == []
+    assert registry.host_for_screen(screen) is host
+    second = publish()
+    assert len(windows) == len(layers) == len(links) == 1
+    second.release()
+    registry.release_empty_hosts()
+    assert compositor._window is compositor._metal_layer is compositor._display_link is None
+    assert disposed == [display_link]
+
+
+@pytest.mark.parametrize("change", ["width", "scale"])
+def test_retained_presentation_rebuilds_on_display_geometry_change(monkeypatch, change):
+    mod, screen, dimensions, _, windows, layers, links, _, _ = _retained_compositor(monkeypatch)
+    host = mod.OverlayCompositorRegistry().host_for_screen(screen)
+    client = host.register_client(_identity("preview", host.display_id),
+                                  window=_FakeWindow(99), content_view=object())
+    assert client.publish(_snapshot("preview"))
+    client.release()
+    dimensions[change] += 1
+    again = host.register_client(_identity("preview", host.display_id),
+                                 window=_FakeWindow(99), content_view=object())
+    assert again.publish(_snapshot("preview"))
+    assert len(windows) == len(layers) == len(links) == 2
+
+
+def test_retained_capture_rejects_previous_session_surface(monkeypatch):
+    from spoke.fullscreen_compositor import FullScreenCompositor, _CaptureStartAttempt
+    from spoke import metal_warp
+    monkeypatch.setattr(metal_warp, "get_metal_warp_pipeline", lambda: object())
+    compositor = FullScreenCompositor(object())
+    previous = _CaptureStartAttempt(generation=1, on_state=None)
+    current = _CaptureStartAttempt(generation=2, on_state=None)
+    current.state = "started"
+    compositor._capture_attempt = current
+    compositor._running = True
+    compositor.submit_iosurface("fresh", width=8, height=8, capture_attempt=current)
+    compositor.submit_iosurface("stale", width=8, height=8, capture_attempt=previous)
+    assert compositor._latest_iosurface == "fresh"
+
+
+def test_warm_window_waits_for_current_gpu_completion_without_old_reveal(monkeypatch):
+    from PyObjCTools import AppHelper
+    mod, screen, _, pipeline, _, _, _, _, _ = _retained_compositor(monkeypatch)
+    queued, completed = [], []
+    monkeypatch.setattr(AppHelper, "callAfter", lambda fn, *args: queued.append((fn, args)))
+    def render(*args, **kwargs):
+        if kwargs.get("on_completed"):
+            completed.append(kwargs["on_completed"])
+        return True
+    pipeline.warp_to_drawable.side_effect = render
+    host = mod.OverlayCompositorRegistry().host_for_screen(screen)
+    def publish():
+        client = host.register_client(_identity("preview", host.display_id),
+                                      window=_FakeWindow(99), content_view=object())
+        assert client.publish(_snapshot("preview"))
+        return client
+    publish().release()
+    second = publish()
+    compositor = host._compositor
+    window = compositor._window
+    assert window.setAlphaValue_.call_args.args == (0.0,)
+    compositor.submit_iosurface("fresh", width=1000, height=800)
+    compositor._on_display_link()
+    assert len(completed) == 1, "warm frame did not request asynchronous GPU completion"
+    completed.pop()(True)
+    second.release()
+    publish()
+    for fn, args in queued:
+        fn(*args)
+    assert window.setAlphaValue_.call_args.args == (0.0,), "old completion revealed a newer session"
+    queued.clear()
+    compositor.submit_iosurface("fresh-again", width=1000, height=800)
+    compositor._on_display_link()
+    completed.pop()(True)
+    for fn, args in queued:
+        fn(*args)
+    assert window.setAlphaValue_.call_args.args == (1.0,)
+
+
 def test_compositor_layer_matches_the_captured_display_color_space(monkeypatch):
     import importlib
     from unittest.mock import MagicMock
@@ -141,6 +280,9 @@ class _FakeFullScreenCompositor:
 
     def stop(self):
         self.stop_calls += 1
+
+    def suspend(self):
+        self.stop()
 
     def diagnostics_snapshot(self):
         return dict(self.diagnostics)
@@ -883,7 +1025,7 @@ def test_release_one_client_keeps_host_running_until_last_client_releases(monkey
     preview.release()
 
     assert compositor.stop_calls == 1
-    assert registry.host_for_screen(screen) is not host
+    assert registry.host_for_screen(screen) is host
 
 
 def test_host_stops_when_all_clients_are_hidden(monkeypatch):
@@ -1202,7 +1344,7 @@ def test_duplicate_client_registration_returns_same_live_handle(monkeypatch):
     second.release()
 
     assert _FakeFullScreenCompositor.instances[0].stop_calls == 1
-    assert registry.host_for_screen(screen) is not host
+    assert registry.host_for_screen(screen) is host
 
 
 def test_legacy_assistant_shell_config_preserves_absent_preview_warp_controls():
@@ -2027,7 +2169,7 @@ def test_screen_capture_start_acknowledgment_is_async_and_truthful(
     monkeypatch.setattr(compositor_module, "_configure_stream_frame_interval", lambda config: None)
     monkeypatch.setattr(compositor_module, "_build_stream_output_class", lambda: None)
     monkeypatch.setattr(compositor_module, "_make_stream_handler_queue", lambda name: object())
-    monkeypatch.setattr(compositor_module, "_CompositorRendererProxy", lambda *args: object())
+    monkeypatch.setattr(compositor_module, "_CompositorRendererProxy", lambda *args, **kwargs: object())
     monkeypatch.setattr(backdrop_stream, "_ScreenCaptureKitStreamOutput", StreamOutput, raising=False)
     monkeypatch.setattr(
         backdrop_stream,

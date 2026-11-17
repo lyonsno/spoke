@@ -14,6 +14,7 @@ than "torn overlay."
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 import logging
 import os
 import struct
@@ -332,6 +333,10 @@ class FullScreenCompositor:
         self._window = None
         self._metal_layer = None
         self._display_link = None
+        self._presentation_signature = None
+        self._presentation_epoch = 0
+        self._awaiting_resume_frame = False
+        self._resume_frame_pending = False
         self._stream = None
         self._stream_output = None
         self._stream_renderer_proxy = None
@@ -399,6 +404,8 @@ class FullScreenCompositor:
             return True
         self._ensure_diagnostics_fields()
         try:
+            self._presentation_epoch = getattr(self, "_presentation_epoch", 0) + 1
+            self._resume_frame_pending = False
             self._shell_configs = _normalize_shell_configs(shell_config)
             if self._shell_configs:
                 self._sampled_brightness = _initial_brightness_from_shell_config(
@@ -533,6 +540,13 @@ class FullScreenCompositor:
 
     def stop(self) -> None:
         """Tear down everything."""
+        self._stop_activity(retain_presentation=False)
+
+    def suspend(self) -> None:
+        """Stop capture/render activity while retaining hidden presentation objects."""
+        self._stop_activity(retain_presentation=True)
+
+    def _stop_activity(self, *, retain_presentation):
         with self._capture_start_lock:
             attempt = self._capture_attempt
             if attempt is not None and attempt.state in {"pending", "started"}:
@@ -542,12 +556,25 @@ class FullScreenCompositor:
             else:
                 notify = False
             self._running = False
-        self._stop_display_link()
+            self._presentation_epoch = getattr(self, "_presentation_epoch", 0) + 1
+        if retain_presentation and self._display_link is not None:
+            from .metal_warp import _pause_display_link
+            _pause_display_link(self._display_link)
+        else:
+            self._stop_display_link()
         self._stop_capture()
-        self._destroy_fullscreen_window()
+        if retain_presentation and self._window is not None:
+            self._window.setAlphaValue_(0.0)
+            self._window.orderOut_(None)
+        else:
+            self._destroy_fullscreen_window()
         with self._lock:
             self._latest_iosurface = None
             self._latest_pixel_buffer = None
+            self._latest_width = self._latest_height = 0
+            self._on_first_present = None
+            self._present_callbacks = []
+            self._resume_frame_pending = False
         logger.info(
             "FullScreenCompositor: stopped (%d presented / %d ticks)",
             self._presented_count, self._frame_count,
@@ -960,6 +987,20 @@ class FullScreenCompositor:
             origin, size = viewport.window_rect
             frame = NSMakeRect(*origin, *size)
         scale = screen.backingScaleFactor() if hasattr(screen, "backingScaleFactor") else 2.0
+        color_space = screen.colorSpace() if hasattr(screen, "colorSpace") else None
+        signature = (float(frame.origin.x), float(frame.origin.y),
+                     float(frame.size.width), float(frame.size.height), float(scale), color_space)
+        if (getattr(self, "_window", None) is not None
+                and getattr(self, "_metal_layer", None) is not None
+                and signature == getattr(self, "_presentation_signature", None)):
+            self._awaiting_resume_frame = True
+            self._window.setAlphaValue_(0.0)
+            self._window.orderFrontRegardless()
+            return
+        if getattr(self, "_window", None) is not None:
+            self._stop_display_link()
+            self._destroy_fullscreen_window()
+        self._awaiting_resume_frame = False
 
         # Borderless, transparent, full-screen, just below the command overlay
         # so the overlay UI (text, fill) renders on top of the warped screen.
@@ -992,10 +1033,8 @@ class FullScreenCompositor:
         self._metal_layer.setPixelFormat_(80)  # BGRA8Unorm
         # SCK defaults to the display color space. Untagged presentation makes
         # a captured patch visibly differ from the live desktop around it.
-        if hasattr(screen, "colorSpace"):
-            color_space = screen.colorSpace()
-            if color_space is not None and color_space.CGColorSpace() is not None:
-                self._metal_layer.setColorspace_(color_space.CGColorSpace())
+        if color_space is not None and color_space.CGColorSpace() is not None:
+            self._metal_layer.setColorspace_(color_space.CGColorSpace())
         self._metal_layer.setFramebufferOnly_(False)
         self._metal_layer.setOpaque_(False)
         self._metal_layer.setContentsScale_(scale)
@@ -1010,6 +1049,8 @@ class FullScreenCompositor:
 
         content.layer().addSublayer_(self._metal_layer)
         self._window.setContentView_(content)
+        self._presentation_signature = signature
+        self._window.setAlphaValue_(1.0)
         self._window.orderFrontRegardless()
         # Register in class-level set so other compositors exclude us
         try:
@@ -1036,6 +1077,7 @@ class FullScreenCompositor:
                 pass
             self._window = None
         self._metal_layer = None
+        self._presentation_signature = None
 
     # ------------------------------------------------------------------
     # SCK full-display capture
@@ -1111,7 +1153,7 @@ class FullScreenCompositor:
         from spoke.backdrop_stream import _ScreenCaptureKitStreamOutput
 
         # We need a minimal renderer interface for the stream output
-        renderer_proxy = _CompositorRendererProxy(self, bridge)
+        renderer_proxy = _CompositorRendererProxy(self, bridge, attempt=attempt)
         stream_output = _ScreenCaptureKitStreamOutput.alloc().initWithRenderer_(renderer_proxy)
         stream_handler_queue = _make_stream_handler_queue("ai.spoke.fullscreen-compositor")
 
@@ -1600,7 +1642,8 @@ class FullScreenCompositor:
             with self._capture_start_lock:
                 self._schedule_capture_filter_refresh_locked()
 
-    def submit_iosurface(self, iosurface, *, width: int, height: int, pixel_buffer=None, source_display_seconds=None):
+    def submit_iosurface(self, iosurface, *, width: int, height: int, pixel_buffer=None,
+                         source_display_seconds=None, capture_attempt=None):
         """Called from SCK handler queue — must never block.
 
         If pixel_buffer is provided, we hold a reference to it to prevent
@@ -1609,7 +1652,12 @@ class FullScreenCompositor:
         """
         self._ensure_diagnostics_fields()
         now = time.monotonic()
-        with self._lock:
+        with (self._capture_start_lock if capture_attempt is not None else nullcontext()), self._lock:
+            if capture_attempt is not None and (
+                self._capture_attempt is not capture_attempt
+                or capture_attempt.state not in {"pending", "started"} or not self._running
+            ):
+                return
             self._latest_iosurface = iosurface
             self._latest_pixel_buffer = pixel_buffer  # prevent recycling
             self._latest_width = width
@@ -1630,11 +1678,24 @@ class FullScreenCompositor:
 
     def _start_display_link(self):
         from spoke.metal_warp import _create_display_link, _start_display_link
-        self._display_link = _create_display_link(self._on_display_link)
+        if self._display_link is None:
+            self._display_link = _create_display_link(self._on_display_link)
         if self._display_link is None:
             raise RuntimeError("Failed to create CVDisplayLink")
         _start_display_link(self._display_link)
         self._last_report_time = time.monotonic()
+
+    def _resume_frame_completed(self, epoch, success):
+        with self._lock:
+            if epoch != self._presentation_epoch or not self._running:
+                return
+            self._resume_frame_pending = False
+            if not success:
+                return
+            self._awaiting_resume_frame = False
+        if self._window is not None:
+            self._window.setAlphaValue_(1.0)
+            self._window.orderFrontRegardless()
 
     def _stop_display_link(self):
         dl = self._display_link
@@ -1671,6 +1732,7 @@ class FullScreenCompositor:
             capture_received_seconds = self._last_capture_frame_at
             continuous_present = _wants_continuous_present(configs)
 
+        resume_epoch = None
         try:
             if iosurface is None or w <= 0 or h <= 0 or not configs:
                 return
@@ -1745,13 +1807,25 @@ class FullScreenCompositor:
                 })
 
             warp_start = time.monotonic()
+            completion = {}
+            with self._lock:
+                if getattr(self, "_awaiting_resume_frame", False) and not self._resume_frame_pending:
+                    self._resume_frame_pending = True
+                    resume_epoch = self._presentation_epoch
+            if resume_epoch is not None:
+                from PyObjCTools import AppHelper
+                completion["on_completed"] = lambda success: AppHelper.callAfter(
+                    self._resume_frame_completed, resume_epoch, success)
             did_present = self._pipeline.warp_to_drawable(
                 iosurface,
                 drawable,
                 width=w,
                 height=h,
                 shell_config=warp_configs if len(warp_configs) > 1 else warp_configs[0],
+                **completion,
             )
+            if not did_present and resume_epoch is not None:
+                self._resume_frame_completed(resume_epoch, False)
             warp_end = time.monotonic()
             dispatch_snapshot = getattr(self._pipeline, "warp_dispatches_by_client_snapshot", None)
             warp_dispatches_by_client = dispatch_snapshot() if callable(dispatch_snapshot) else {}
@@ -1808,6 +1882,8 @@ class FullScreenCompositor:
             elif self._frame_count <= 5:
                 logger.info("Compositor tick[%d]: warp_to_drawable returned False", self._frame_count)
         except Exception:
+            if resume_epoch is not None:
+                self._resume_frame_completed(resume_epoch, False)
             if self._frame_count <= 10:
                 logger.info("Compositor tick[%d] failed", self._frame_count, exc_info=True)
         finally:
@@ -1908,9 +1984,10 @@ class FullScreenCompositor:
 class _CompositorRendererProxy:
     """Minimal proxy so _ScreenCaptureKitStreamOutput can deliver frames."""
 
-    def __init__(self, compositor: FullScreenCompositor, bridge: dict):
+    def __init__(self, compositor: FullScreenCompositor, bridge: dict, *, attempt=None):
         self._compositor = compositor
         self._bridge = bridge
+        self._attempt = attempt
         self._diag_n = 0
 
     def _consume_sample_buffer(self, sample_buffer, output_type):
@@ -1994,7 +2071,8 @@ class _CompositorRendererProxy:
                 if os.environ.get("SPOKE_COMPOSITOR_PRESENTATION_TIMING") == "1" else None
             )
             self._compositor.submit_iosurface(
-                ios_obj, width=w, height=h, pixel_buffer=pb, source_display_seconds=source_time
+                ios_obj, width=w, height=h, pixel_buffer=pb, source_display_seconds=source_time,
+                **({"capture_attempt": self._attempt} if self._attempt is not None else {}),
             )
 
 
@@ -2230,11 +2308,15 @@ class OverlayCompositorRegistry:
         if host is None:
             host = OverlayCompositorHost(registry_key, screen)
             _shared_overlay_hosts[registry_key] = host
+        else:
+            host._screen = screen
+            host._compositor._screen = screen
         return host
 
     def release_empty_hosts(self) -> None:
         for registry_key, host in list(_shared_overlay_hosts.items()):
             if not host.client_count:
+                host._compositor.stop()
                 _shared_overlay_hosts.pop(registry_key, None)
 
 
@@ -2437,10 +2519,9 @@ class OverlayCompositorHost:
             return
         if should_stop:
             try:
-                self._compositor.stop()
+                self._compositor.suspend()
             except Exception:
                 logger.debug("Failed to stop shared overlay compositor host", exc_info=True)
-        _shared_overlay_hosts.pop(self._registry_key, None)
 
     @property
     def capture_start_state(self) -> str:
@@ -2574,6 +2655,8 @@ class OverlayCompositorHost:
         window = getattr(self._compositor, "_window", None)
         if window is None:
             return
+        if visible and getattr(self._compositor, "_awaiting_resume_frame", False):
+            return
         try:
             if hasattr(window, "setAlphaValue_"):
                 window.setAlphaValue_(1.0 if visible else 0.0)
@@ -2624,7 +2707,7 @@ class OverlayCompositorHost:
                 self._capture_state = "cancelled"
             if should_stop:
                 try:
-                    self._compositor.stop()
+                    self._compositor.suspend()
                 except Exception:
                     logger.debug("Failed to stop shared overlay compositor host", exc_info=True)
             update_all = getattr(self._compositor, "update_shell_configs", None)

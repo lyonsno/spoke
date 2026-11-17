@@ -16,15 +16,20 @@ def main():
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--expected-digest", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--visual-out", type=Path)
+    parser.add_argument("--metal-completion", action="store_true")
     args = parser.parse_args()
     root = args.repo_root.resolve()
     report = {"passed": False, "phase": "source", "repo_root": str(root)}
     release = threading.Event()
     cap = None
     pill = None
+    visual_window = None
     try:
         sources = [root / p for p in ("spoke/__main__.py", "spoke/capture.py", "spoke/handsfree.py",
-                                     "spoke/glow.py")]
+                                     "spoke/glow.py", "spoke/overlay.py",
+                                     "spoke/fullscreen_compositor.py", "spoke/metal_warp.py",
+                                     "spoke/presentation_timing.py")]
         report["source_digest"] = hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()
         assert report["source_digest"] == args.expected_digest, "capture source digest mismatch"
         sys.path.insert(0, str(root))
@@ -34,8 +39,11 @@ def main():
         report["phase"] = "bridge"
         import objc
         from Foundation import NSDate, NSRunLoop
-        from spoke import __main__ as mod, capture, handsfree, glow
-        assert [Path(m.__file__).resolve() for m in (mod, capture, handsfree, glow)] == sources
+        from spoke import (__main__ as mod, capture, handsfree, glow, overlay,
+                           fullscreen_compositor, metal_warp, presentation_timing)
+        assert [Path(m.__file__).resolve() for m in (
+            mod, capture, handsfree, glow, overlay, fullscreen_compositor,
+            metal_warp, presentation_timing)] == sources
         report["bridge_version"] = objc.__version__
         report["effective_modules"] = [str(p) for p in sources]
         d = objc.super(mod.SpokeAppDelegate, mod.SpokeAppDelegate.alloc()).init()
@@ -181,23 +189,114 @@ def main():
                 "History did not request fresh glow window removal")
             assert not d._transcribing
             report["history_glow_cleanup_passed"] = True
-        report["phase"] = "pill_timer_bridge"
-        from Foundation import NSTimer
-        from spoke.overlay import TranscriptionOverlay
-        pill = TranscriptionOverlay.alloc().initWithScreen_(None)
+        report["phase"] = "pill_animation_bridge"
+        from Quartz import CALayer
+        pill = overlay.TranscriptionOverlay.alloc().initWithScreen_(None)
         pill._window = MagicMock()
-        pill._show_started_at = time.perf_counter()
-        pill._last_show_timing = {"show_generation": 1}
-        pill._fade_direction = 1
-        pill._fade_step = 0
-        pill._fade_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            0.01, pill, "fadeStep:", None, True)
-        run_until(lambda: "first_fade_callback_ms" in pill._last_show_timing)
-        pill._cancel_fade()
-        assert pill._last_show_timing["first_fade_callback_ms"] >= 0
-        assert pill._window.setAlphaValue_.called
-        report["installed_pill_timer_clock_passed"] = True
-        report["pill_timer_clock"] = dict(pill._last_show_timing)
+        layer = CALayer.alloc().init()
+        pill._wrapper_view = SimpleNamespace(layer=lambda: layer)
+        pill._start_fade_out(duration=0.01)
+        animation = layer.animationForKey_("spoke.preview.opacity")
+        assert animation is not None and animation.keyPath() == "opacity"
+        assert animation.fromValue() == 1.0 and animation.toValue() == 0.0
+        assert abs(animation.duration() - 0.01) < 1e-9
+        completion_timer = pill._fade_timer
+        assert completion_timer.isValid()
+        report["pill_animation"] = {
+            "duration": animation.duration(), "from": animation.fromValue(),
+            "to": animation.toValue(),
+        }
+        run_until(lambda: pill._fade_timer is None)
+        assert not completion_timer.isValid()
+        report["pill_animation"]["timer_valid_after_completion"] = False
+        pill._window.orderOut_.assert_called_once_with(None)
+        report["installed_pill_animation_passed"] = True
+        if args.metal_completion:
+            report["phase"] = "native_metal_completion"
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n")
+            import ctypes
+            metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+            metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+            pointer = metal.MTLCreateSystemDefaultDevice()
+            assert pointer, "Native Metal device unavailable"
+            device = objc.objc_object(c_void_p=pointer)
+            queue = device.newCommandQueue()
+            command = queue.commandBuffer()
+            statuses = []
+            presentation_timing._attach_native_object_handler(
+                command, "addCompletedHandler:", lambda current: statuses.append(int(current.status())))
+            command.commit()
+            run_until(lambda: bool(statuses))
+            assert statuses == [4], "Native empty Metal command did not complete successfully"
+            report["native_metal_completion"] = {
+                "class": type(command).__name__, "device": str(device.name()), "statuses": statuses,
+            }
+        if args.visual_out is not None:
+            report["phase"] = "native_visual_setup"
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n")
+            import AppKit as AK
+            from Quartz import CATransaction
+            app = AK.NSApplication.sharedApplication()
+            app.setActivationPolicy_(AK.NSApplicationActivationPolicyProhibited)
+            app.finishLaunching()
+            screen = AK.NSScreen.mainScreen()
+            assert screen is not None, "No native display available"
+            class IsolatedWindow:
+                def __init__(self, window):
+                    self.window = window
+                def setAlphaValue_(self, value):
+                    self.window.setAlphaValue_(0.0)
+                def __getattr__(self, name):
+                    return getattr(self.window, name)
+            pill._cancel_fade()
+            pill = overlay.TranscriptionOverlay.alloc().initWithScreen_(screen)
+            with patch.object(overlay, "_start_overlay_fill_worker", lambda work: work()):
+                pill.setup()
+            visual_window = pill._window
+            visual_window.setAlphaValue_(0.0)
+            visual_window.setIgnoresMouseEvents_(True)
+            visual_window.setLevel_(-1000)
+            pill._window = IsolatedWindow(visual_window)
+            pill._publish_preview_compositor_snapshot = lambda **kwargs: False
+            pill.show()
+            pill._cancel_fade()
+            pill._set_text_view_content("A dictation begins.")
+            pill._text_view.setTextColor_(
+                AK.NSColor.colorWithSRGBRed_green_blue_alpha_(1, 1, 1, overlay._TEXT_ALPHA_MAX))
+            run_until(lambda: pill._fill_layer.contents() is not None)
+            wrapper = pill._wrapper_view
+            wrapper.displayIfNeeded()
+            pill._text_view.displayIfNeeded()
+            width, height = int(wrapper.bounds().size.width), int(wrapper.bounds().size.height)
+            args.visual_out.mkdir(parents=True, exist_ok=True)
+            frames = {}
+            for name, opacity in (("rest", 1.0), ("quarter", 0.25), ("hidden", 0.0)):
+                report["phase"] = "native_visual_" + name
+                args.out.write_text(json.dumps(report, indent=2) + "\n")
+                pill._set_pill_opacity(opacity)
+                CATransaction.flush()
+                bitmap = AK.NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+                    None, width, height, 8, 4, True, False,
+                    AK.NSDeviceRGBColorSpace, width * 4, 32)
+                graphics = AK.NSGraphicsContext.graphicsContextWithBitmapImageRep_(bitmap)
+                wrapper.layer().renderInContext_(graphics.CGContext())
+                raw = bytes(bitmap.bitmapData())
+                alphas = raw[3::4]
+                occupied = sum(value != 0 for value in alphas)
+                assert (occupied > 0) == (opacity > 0), "Native pill pixels do not follow wrapper opacity"
+                path = args.visual_out / (name + ".png")
+                png = bitmap.representationUsingType_properties_(AK.NSBitmapImageFileTypePNG, {})
+                assert png and png.writeToFile_atomically_(str(path), True), "Native PNG was not written"
+                frames[name] = {"path": str(path), "occupied_pixels": occupied,
+                                "max_alpha": max(alphas), "size": [width, height]}
+            assert 0 < frames["quarter"]["max_alpha"] < frames["rest"]["max_alpha"]
+            report["visual"] = {"route": "native-wrapper-layer-static-snapshot",
+                                "bitmap_scale": 1, "frames": frames,
+                                "window_alpha": visual_window.alphaValue(),
+                                "native_window_is_key": bool(visual_window.isKeyWindow())}
+            assert visual_window.alphaValue() == 0 and not visual_window.isKeyWindow()
         report.update(passed=True, phase="complete")
     except BaseException as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
@@ -206,6 +305,8 @@ def main():
         try:
             if pill is not None:
                 pill._cancel_fade()
+            if visual_window is not None:
+                visual_window.orderOut_(None)
             if cap is not None:
                 cap.stop()
                 assert cap._teardown_complete.wait(10), "fixture teardown did not finish"

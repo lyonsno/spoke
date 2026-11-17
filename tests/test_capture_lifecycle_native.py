@@ -16,7 +16,8 @@ def test_native_capture_completion_and_source_identity(tmp_path, matching_source
     root = Path(__file__).resolve().parents[1]
     digest = hashlib.sha256(b"".join((root / p).read_bytes()
         for p in ("spoke/__main__.py", "spoke/capture.py", "spoke/handsfree.py",
-                  "spoke/glow.py"))).hexdigest()
+                  "spoke/glow.py", "spoke/overlay.py", "spoke/fullscreen_compositor.py",
+                  "spoke/metal_warp.py", "spoke/presentation_timing.py"))).hexdigest()
     out = tmp_path / "capture-report.json"
     argv = [str(root / "tests/native_capture_lifecycle_witness.py"),
         "--repo-root", str(root), "--expected-digest", digest if matching_source else "wrong",
@@ -60,7 +61,7 @@ with patch.object(mod.SpokeAppDelegate, "_cancel_transcription_for_recovery",
         assert report["capture_admitted_before_graphics"]
         assert report["stale_completion_ignored"]
         assert report["handsfree_completion_passed"]
-        assert report["installed_pill_timer_clock_passed"]
+        assert report["installed_pill_animation_passed"]
         assert report["persistent_glow_release_and_retry_passed"]
         assert len(report["retained_fixture_audio"]) == 2
         assert report["history_glow_cleanup_passed"]

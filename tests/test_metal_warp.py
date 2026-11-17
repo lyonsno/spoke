@@ -631,6 +631,31 @@ def test_single_shell_queued_parameters_survive_next_submission(queued_warp_pipe
     assert metal_warp.struct.unpack(metal_warp._WARP_PARAMS_FORMAT, second.payload())[10] == 75.0
 
 
+def test_drawable_completion_is_async_and_reports_gpu_failure(queued_warp_pipeline):
+    from types import SimpleNamespace
+    pipeline, drawable = queued_warp_pipeline
+    queue = pipeline._command_queue
+    original = queue.commandBuffer
+    handlers = []
+    def command_buffer():
+        value = original()
+        value.addCompletedHandler_ = handlers.append
+        return value
+    queue.commandBuffer = command_buffer
+    finished = []
+    config = {"center_x": 25.0, "center_y": 20.0,
+              "content_width_points": 20.0, "content_height_points": 10.0}
+    assert pipeline.warp_to_drawable(object(), drawable(), width=100, height=50,
+                                     shell_config=config, on_completed=finished.append)
+    assert finished == []
+    handlers.pop()(SimpleNamespace(status=lambda: 4))
+    assert finished == [True]
+    assert pipeline.warp_to_drawable(object(), drawable(), width=100, height=50,
+                                     shell_config=config, on_completed=finished.append)
+    handlers.pop()(SimpleNamespace(status=lambda: 5))
+    assert finished == [True, False]
+
+
 def test_multipass_prepares_blur_only_from_each_consumed_source(queued_warp_pipeline):
     pipeline, drawable = queued_warp_pipeline
     config = {"center_x": 25.0, "center_y": 20.0,

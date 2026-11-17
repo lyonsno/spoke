@@ -51,7 +51,7 @@ class _FakeLayer:
     def __init__(self, frame):
         self._frame = frame
         self._background_color = None
-        self._opacity = None
+        self._opacity = 1.0
         self.animations = []
 
     def setFrame_(self, frame):
@@ -69,6 +69,18 @@ class _FakeLayer:
 
     def setOpacity_(self, opacity):
         self._opacity = opacity
+
+    def opacity(self):
+        return self._opacity
+
+    def presentationLayer(self):
+        return None
+
+    def animationForKey_(self, key):
+        return next((animation for name, animation in self.animations if name == key), None)
+
+    def removeAnimationForKey_(self, key):
+        self.animations = [(name, animation) for name, animation in self.animations if name != key]
 
     def setContents_(self, contents):
         self.contents = contents
