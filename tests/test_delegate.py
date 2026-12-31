@@ -2847,6 +2847,152 @@ class TestModelPicker:
         ):
             assert d._model_allowed(main_module._NEMOTRON_CPU_MODEL_ID) is True
 
+    def test_cohere2_local_final_and_history(self, main_module, monkeypatch):
+        import sys
+        monkeypatch.setenv("SPOKE_COHERE2_PYTHON", sys.executable)
+        d = _make_delegate(main_module, monkeypatch)
+        mid = "mlx-community/cohere-transcribe-2.0-bf16"
+        d._whisper_backend = "local"
+        d._whisper_sidecar_url = "http://example.invalid"
+        d._whisper_cloud_url = ""
+        d._transcription_model_id = mid
+        d._command_client = None
+        d._launch_target_menu_state = lambda: None
+        monkeypatch.setattr(d, "_model_allowed", lambda model: True)
+        menu = d._handle_model_menu_action(None)
+        assert mid in {m[0] for m in menu["transcription"]["models"]}
+        assert mid not in {m[0] for m in menu["preview"]["models"]}
+        assert d._sanitize_model_ids(mid, mid) == (main_module._DEFAULT_PREVIEW_MODEL, mid)
+        route = {"backend": "local", "model": mid}
+        choices = [item for item in d._history_model_options() if item["route"]["model"] == mid]
+        assert [item["route"] for item in choices if item["available"]] == [route]
+        assert any(item["route"] == {"backend": "sidecar", "model": d._default_transcription_model()}
+                   for item in d._history_model_options())
+        for client in (d._build_client("", mid), d._build_history_client(route)):
+            assert type(client).__name__ == "Cohere2Client"
+            assert client.supports_cancellation
+            assert not client.is_loaded
+            client.close()
+        d._whisper_backend = "sidecar"
+        assert mid in {m[0] for m in d._handle_model_menu_action(None)["transcription"]["models"]}
+        with pytest.raises(ValueError, match="local"):
+            d._build_client(d._whisper_sidecar_url, mid)
+
+    def test_cohere2_requires_local_install(self, main_module, monkeypatch, tmp_path):
+        d = _make_delegate(main_module, monkeypatch)
+        monkeypatch.setenv("SPOKE_COHERE2_PYTHON", str(tmp_path / "absent"))
+        mid = "mlx-community/cohere-transcribe-2.0-bf16"
+        assert not d._model_allowed(mid)
+        assert not d._history_model_available(mid)
+        with pytest.raises(ValueError, match="not installed"):
+            d._build_history_client({"backend": "local", "model": mid})
+
+    def test_cohere2_cancel_before_submit_cannot_revive_work(self, main_module, monkeypatch):
+        import sys
+        from spoke.inference_process import InferenceCancelled, InferenceControl
+
+        monkeypatch.setenv("SPOKE_COHERE2_PYTHON", sys.executable)
+        d = _make_delegate(main_module, monkeypatch)
+        client = d._build_client("", "mlx-community/cohere-transcribe-2.0-bf16")
+        assert not isinstance(client, main_module.LocalTranscriptionClient)
+        control = InferenceControl()
+        with pytest.raises(InferenceCancelled):
+            with control.context(threading.Lock(), client):
+                assert control.cancel()
+                with pytest.raises(InferenceCancelled):
+                    client.transcribe(b"superseded")
+        assert client._worker.pid is None
+        assert not client.is_loaded
+
+    def test_cohere2_trial_does_not_overwrite_legacy_route(self, main_module, monkeypatch, tmp_path):
+        d = _make_delegate(main_module, monkeypatch)
+        mid = "mlx-community/cohere-transcribe-2.0-bf16"
+        for key in ("SPOKE_PREVIEW_MODEL", "SPOKE_TRANSCRIPTION_MODEL", "SPOKE_WHISPER_MODEL",
+                    "SPOKE_TRANSCRIPTION_BACKEND"):
+            monkeypatch.setenv(key, "")
+        monkeypatch.setattr(d, "_model_allowed", lambda model: True)
+        path = tmp_path / "prefs.json"
+        monkeypatch.setenv("SPOKE_MODEL_PREFERENCES_PATH", str(path))
+        old = {"whisper_backend": "cloud", "transcription_model": "mlx-community/whisper-large-v3-turbo",
+               "preview_model": "preview-model", "preview_backend": "sidecar"}
+        assert d._save_preferences(old)
+        d._whisper_backend = "cloud"
+        d._preview_backend = "sidecar"
+        d._relaunch = MagicMock()
+        d._whisper_sidecar_url = "http://example.invalid"
+        d._handle_model_menu_action(("transcription", mid))
+        assert d._load_preferences() == dict(old, cohere2_final=True)
+        monkeypatch.delenv("SPOKE_TRANSCRIPTION_MODEL", raising=False)
+        d._preview_model_id, d._transcription_model_id = d._resolve_model_ids()
+        assert d._transcription_model_id == mid
+        assert d._whisper_backend == "local"
+        assert d._save_model_preferences("new-preview", mid)
+        assert d._load_preferences()["transcription_model"] == old["transcription_model"]
+        d._handle_model_menu_action(("transcription_backend", "sidecar"))
+        assert d._resolve_model_ids()[1] == old["transcription_model"]
+        d._handle_model_menu_action(("transcription_backend", "local"))
+        assert d._resolve_model_ids()[1] == old["transcription_model"]
+        d._transcription_model_id = old["transcription_model"]
+        d._handle_model_menu_action(("transcription", mid))
+        assert d._load_preferences()["cohere2_final"] is True
+        monkeypatch.delenv("SPOKE_TRANSCRIPTION_MODEL", raising=False)
+        assert d._save_model_preferences("new-preview", "new-final")
+        assert d._load_preferences()["whisper_backend"] == "local"
+        assert d._resolve_model_ids()[1] == "new-final"
+
+    @pytest.mark.parametrize("backend", ["cloud", "sidecar"])
+    def test_cohere2_one_choice_switches_final_only_from_remote(self, main_module, monkeypatch, backend):
+        d = _make_delegate(main_module, monkeypatch)
+        mid = "mlx-community/cohere-transcribe-2.0-bf16"
+        d._whisper_backend = backend
+        d._preview_backend = "sidecar"
+        d._preview_model_id = "mlx-community/whisper-small.en-mlx"
+        d._transcription_model_id = "cloud-model"
+        prefs = {"whisper_backend": backend, "preview_model": d._preview_model_id,
+                 "whisper_cloud_model": "cloud-model", "retranscription_route": {"backend": "local"}}
+        d._load_preferences = lambda: dict(prefs)
+        d._save_preferences = MagicMock(return_value=False)
+        d._relaunch = MagicMock()
+        monkeypatch.setattr(d, "_model_allowed", lambda model: True)
+        monkeypatch.setenv("SPOKE_TRANSCRIPTION_BACKEND", backend)
+        monkeypatch.setenv("SPOKE_TRANSCRIPTION_MODEL", "old-model")
+        menu = d._handle_model_menu_action(None)
+        assert any(m == mid and "local" in label.lower() for m, label, _ in menu["transcription"]["models"])
+        d._handle_model_menu_action(("transcription", mid))
+        d._relaunch.assert_not_called()
+        assert os.environ["SPOKE_TRANSCRIPTION_MODEL"] == "old-model"
+        assert os.environ["SPOKE_TRANSCRIPTION_BACKEND"] == backend
+        d._save_preferences.reset_mock()
+        d._save_preferences.return_value = True
+        d._handle_model_menu_action(("transcription", mid))
+        d._save_preferences.assert_called_once_with(dict(prefs, cohere2_final=True))
+        assert os.environ.get("SPOKE_TRANSCRIPTION_BACKEND", "local") == "local"
+        assert os.environ.get("SPOKE_TRANSCRIPTION_MODEL", mid) == mid
+        d._relaunch.assert_called_once()
+
+    @pytest.mark.parametrize("override, action", [
+        ("SPOKE_WHISPER_MODEL", "sidecar"),
+        ("SPOKE_TRANSCRIPTION_MODEL", "configure_whisper_cloud"),
+    ])
+    def test_cohere2_exit_clears_overrides(self, main_module, monkeypatch, override, action):
+        d = _make_delegate(main_module, monkeypatch)
+        mid = main_module.COHERE2_MODEL
+        monkeypatch.setenv(override, mid)
+        monkeypatch.setenv("SPOKE_TRANSCRIPTION_BACKEND", "local")
+        d._whisper_backend = "local"
+        d._whisper_sidecar_url = "http://sidecar.invalid"
+        d._relaunch = MagicMock()
+        assert d._save_preferences({"cohere2_final": True, "whisper_backend": "cloud"})
+        with patch.object(main_module, "NSAlert") as alert, patch.object(main_module, "NSTextField") as field:
+            alert.new.return_value.runModal.return_value = 1000
+            field.alloc.return_value.initWithFrame_.return_value.stringValue.return_value = "test-only"
+            d._handle_model_menu_action(("transcription_backend", action))
+        d._relaunch.assert_called_once()
+        assert os.getenv(override) != mid
+        assert not os.getenv("SPOKE_TRANSCRIPTION_BACKEND")
+        assert not d._load_preferences().get("cohere2_final")
+        assert d._load_preferences()["whisper_backend"] == ("sidecar" if action == "sidecar" else "cloud")
+
     def test_nemotron_cpu_is_final_only(self, main_module, monkeypatch):
         d = _make_delegate(main_module, monkeypatch)
 
@@ -4220,6 +4366,37 @@ class TestDualModelConfiguration:
             decode_timeout=30.0,
             eager_eval=False,
         )
+
+    @pytest.mark.parametrize("source", ["saved", "explicit", "missing", "local", "  "])
+    def test_init_cohere2_never_inherits_cloud_url(self, main_module, monkeypatch, tmp_path, source):
+        mid = "mlx-community/cohere-transcribe-2.0-bf16"
+        for name in ("SPOKE_TRANSCRIPTION_BACKEND", "SPOKE_PREVIEW_BACKEND",
+                     "SPOKE_PREVIEW_MODEL", "SPOKE_TRANSCRIPTION_MODEL", "SPOKE_WHISPER_MODEL"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("SPOKE_MODEL_PREFERENCES_PATH", str(tmp_path / "models.json"))
+        if source == "explicit":
+            monkeypatch.setenv("SPOKE_TRANSCRIPTION_MODEL", mid)
+        elif source in {"local", "  "}:
+            monkeypatch.setenv("SPOKE_TRANSCRIPTION_BACKEND", source)
+        d = main_module.SpokeAppDelegate.__new__(main_module.SpokeAppDelegate)
+        prefs = dict(
+            whisper_backend="cloud", preview_backend="sidecar", cohere2_final=source != "explicit",
+            preview_model="mlx-community/whisper-small.en-mlx",
+            transcription_model="mlx-community/whisper-large-v3-turbo",
+            whisper_cloud_url="https://cloud.invalid", whisper_sidecar_url="http://sidecar.invalid")
+        assert d._save_preferences(prefs)
+        with patch.object(main_module, "Cohere2Client") as cohere, \
+                patch.object(main_module, "TranscriptionClient") as remote, \
+                patch.object(main_module, "LocalTranscriptionClient") as local:
+            cohere.available.return_value = source != "missing"
+            d.init()
+        assert d._whisper_backend == "local"
+        assert d._whisper_url == ""
+        assert d._client is (local if source == "missing" else cohere).return_value
+        assert d._preview_client is remote.return_value
+        assert remote.call_count == 1
+        assert remote.call_args.kwargs["base_url"] == "http://sidecar.invalid"
+        assert d._load_preferences() == prefs
 
     def test_init_loads_persisted_model_preferences_when_env_vars_absent(
         self, main_module, monkeypatch

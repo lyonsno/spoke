@@ -68,8 +68,10 @@ class InferenceCancelled(RuntimeError):
 
 
 class InferenceProcess:
-    def __init__(self, module, client_class, kwargs):
+    def __init__(self, module, client_class, kwargs, *, python=None):
         self._config = (module, client_class, kwargs)
+        # An opt-in runtime must not pick up the launcher's MLX via PYTHONPATH.
+        self._command = [sys.executable] if python is None else [python, "-Es"]
         self._calls = threading.Lock()
         self._state = threading.Lock()
         self._generation = 0
@@ -110,7 +112,7 @@ class InferenceProcess:
                         try:
                             root = Path(__file__).resolve().parents[1]
                             process = subprocess.Popen(
-                                [sys.executable, "-m", "spoke.inference_process", str(child.fileno()), str(os.getpid())],
+                                [*self._command, "-m", "spoke.inference_process", str(child.fileno()), str(os.getpid())],
                                 cwd=root, pass_fds=(child.fileno(),), start_new_session=True)
                             connection = Connection(parent.detach())
                             with self._state:

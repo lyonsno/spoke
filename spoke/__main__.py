@@ -233,6 +233,7 @@ from .launch_targets import (
 from .menubar import MenuBarIcon
 from .overlay import TranscriptionOverlay
 from .transcribe import TranscriptionClient
+from .transcribe_cohere2 import COHERE2_MODEL, Cohere2Client
 from .transcribe_local import LocalTranscriptionClient, supports_eager_eval
 from .inference_process import InferenceCancelled, InferenceControl
 from .transcribe_parakeet import ParakeetCoreMLClient, _PARAKEET_MODEL_ID
@@ -1145,6 +1146,9 @@ class SpokeAppDelegate(NSObject):
             or self._whisper_backend
         )
 
+        # Resolve local-only choices before binding the final endpoint.
+        self._preview_model_id, self._transcription_model_id = self._resolve_model_ids()
+
         # Resolve effective URL + API key for each role.
         transcription_url, transcription_api_key = self._resolve_whisper_endpoint(
             self._whisper_backend
@@ -1157,7 +1161,6 @@ class SpokeAppDelegate(NSObject):
         self._preview_url = preview_url
         self._preview_api_key = preview_api_key
 
-        self._preview_model_id, self._transcription_model_id = self._resolve_model_ids()
         # Cloud backend uses its own model ID for each role.
         if self._whisper_backend == "cloud":
             self._transcription_model_id = self._whisper_cloud_model
@@ -3516,7 +3519,7 @@ class SpokeAppDelegate(NSObject):
         return bool(window is not None and window.isKeyWindow())
 
     def _history_model_available(self, model: str) -> bool:
-        if model in {_NEMOTRON_CPU_MODEL_ID, _WHISPER_CPP_COREML_MODEL_ID}:
+        if model in {COHERE2_MODEL, _NEMOTRON_CPU_MODEL_ID, _WHISPER_CPP_COREML_MODEL_ID}:
             return self._model_allowed(model)
         from .transcribe_local import _resolve_cached_model_source, _huggingface_hub_cache_dir
         if model.startswith("mlx-community/"):
@@ -3534,6 +3537,8 @@ class SpokeAppDelegate(NSObject):
             url, key = self._resolve_whisper_endpoint(backend)
             if url and (backend != "cloud" or key):
                 model = self._whisper_cloud_model if backend == "cloud" else self._transcription_model_id
+                if model == COHERE2_MODEL:
+                    model = self._default_transcription_model()
                 choices.append({"route": {"backend": backend, "model": model},
                                 "label": f"{label}: {model}", "available": True})
         return choices
@@ -6214,13 +6219,14 @@ class SpokeAppDelegate(NSObject):
         ("mlx-community/whisper-large-v3-turbo", "v3 Large Turbo (float16)"),
         (_WHISPER_CPP_COREML_MODEL_ID, "whisper.cpp CoreML/ANE (configured)"),
         (_NEMOTRON_CPU_MODEL_ID, "Nemotron 3.5 ASR 0.6B (CPU, final only)"),
+        (COHERE2_MODEL, "Cohere Transcribe 2 (Local, verbatim)"),
         ("Qwen/Qwen3-ASR-0.6B", "Qwen3 ASR 0.6B (streaming)"),
         (_PARAKEET_MODEL_ID, "Parakeet CTC-110M (CoreML/ANE, preview only)"),
     ]
 
     # Parakeet is preview-only: too rough for final transcription
     _PREVIEW_ONLY_MODELS = frozenset({_PARAKEET_MODEL_ID})
-    _FINAL_ONLY_MODELS = frozenset({_NEMOTRON_CPU_MODEL_ID})
+    _FINAL_ONLY_MODELS = frozenset({_NEMOTRON_CPU_MODEL_ID, COHERE2_MODEL})
 
     def _select_model(self, model_id):
         """Model picker. Pass None to get the menu list, or a model ID to switch."""
@@ -6267,14 +6273,15 @@ class SpokeAppDelegate(NSObject):
                 current_preview,
                 current_transcription,
             )
+            models = self._select_model(None)
             state = {
                 "transcription": {
                     "selected": current_transcription,
-                    "models": self._select_model(None),
+                    "models": models,
                 },
                 "preview": {
                     "selected": current_preview,
-                    "models": self._select_model(None),
+                    "models": [m for m in models if m[0] not in self._FINAL_ONLY_MODELS],
                 },
             }
             launch_target = self._launch_target_menu_state()
@@ -6408,9 +6415,9 @@ class SpokeAppDelegate(NSObject):
                 "cloud": "Cloud (OpenAI)",
             }
 
-            def _backend_items(selected: str) -> list:
+            def _backend_items(selected: str, local_label="Local Whisper") -> list:
                 return [
-                    ("local", "Local Whisper", selected == "local"),
+                    ("local", local_label, selected == "local"),
                     ("sidecar", (
                         f"Sidecar ({_url_host(whisper_sidecar_url)})"
                         if has_whisper_sidecar_url
@@ -6427,7 +6434,8 @@ class SpokeAppDelegate(NSObject):
 
             state["transcription_backend"] = {
                 "title": f"Final: {backend_labels.get(whisper_backend, whisper_backend)}",
-                "items": _backend_items(whisper_backend),
+                "items": _backend_items(whisper_backend, "Local (Cohere 2)"
+                                        if current_transcription == COHERE2_MODEL else "Local Whisper"),
             }
             state["preview_backend"] = {
                 "title": f"Preview: {backend_labels.get(preview_backend, preview_backend)}",
@@ -6603,6 +6611,19 @@ class SpokeAppDelegate(NSObject):
             self._toggle_local_whisper_setting(model_id)
             return
         if role not in {"preview", "transcription"}:
+            return
+        if role == "transcription" and model_id == COHERE2_MODEL:
+            # Older builds send unknown transcription_model IDs to Whisper.
+            # Keep their saved backend and model intact during the trial.
+            if self._transcription_model_id == model_id or not self._model_allowed(model_id):
+                return
+            if not self._save_preference("cohere2_final", True):
+                if self._menubar is not None:
+                    self._menubar.set_status_text("Couldn't save model selection")
+                return
+            os.environ.pop("SPOKE_TRANSCRIPTION_BACKEND", None)
+            os.environ["SPOKE_TRANSCRIPTION_MODEL"] = model_id
+            self._relaunch()
             return
         current_preview = getattr(
             self,
@@ -6820,6 +6841,9 @@ class SpokeAppDelegate(NSObject):
         explicit_transcription_model = (
             os.environ.get("SPOKE_TRANSCRIPTION_MODEL") or legacy_model
         )
+        explicit_backend = os.environ.get("SPOKE_TRANSCRIPTION_BACKEND", "").strip()
+        trial = (prefs.get("cohere2_final") is True and not explicit_transcription_model
+                 and explicit_backend in {"", "local"})
         raw_preview_model = (
             explicit_preview_model
             or legacy_model
@@ -6829,9 +6853,16 @@ class SpokeAppDelegate(NSObject):
         raw_transcription_model = (
             explicit_transcription_model
             or legacy_model
+            or (COHERE2_MODEL if trial else None)
             or prefs.get("transcription_model")
             or self._default_transcription_model()
         )
+        if raw_transcription_model == COHERE2_MODEL:
+            # A missing trial installation can fall back to local Whisper,
+            # but must never send a local request to the saved cloud endpoint.
+            if explicit_backend not in {"", "local"}:
+                raise ValueError("Cohere 2 requires the local transcription backend")
+            self._whisper_backend = "local"
         for role, explicit_model in (
             ("preview", explicit_preview_model),
             ("transcription", explicit_transcription_model),
@@ -6848,7 +6879,9 @@ class SpokeAppDelegate(NSObject):
             raw_transcription_model,
         )
         if (
-            not os.environ.get("SPOKE_PREVIEW_MODEL")
+            # A missing trial runtime is temporary, not a change of saved model.
+            not trial
+            and not os.environ.get("SPOKE_PREVIEW_MODEL")
             and not os.environ.get("SPOKE_TRANSCRIPTION_MODEL")
             and not legacy_model
             and (
@@ -6914,10 +6947,13 @@ class SpokeAppDelegate(NSObject):
 
     def _load_model_preferences(self) -> dict:
         prefs = self._load_preferences()
-        return {
+        models = {
             "preview_model": prefs.get("preview_model"),
             "transcription_model": prefs.get("transcription_model"),
         }
+        if prefs.get("cohere2_final") is True:
+            models["cohere2_final"] = True
+        return models
 
     def _load_command_model_preference(self) -> str | None:
         return self._load_preferences().get("command_model")
@@ -7053,7 +7089,12 @@ class SpokeAppDelegate(NSObject):
     ) -> bool:
         payload = self._load_preferences()
         payload["preview_model"] = preview_model
-        payload["transcription_model"] = transcription_model
+        if transcription_model == COHERE2_MODEL:
+            payload["cohere2_final"] = True
+        else:
+            if payload.pop("cohere2_final", False):
+                payload["whisper_backend"] = "local"
+            payload["transcription_model"] = transcription_model
         return self._save_preferences(payload)
 
     def _save_command_model_preference(self, model_id: str) -> bool:
@@ -7098,6 +7139,8 @@ class SpokeAppDelegate(NSObject):
 
     def _save_preference(self, key: str, value) -> bool:
         payload = self._load_preferences()
+        if key == "whisper_backend":
+            payload.pop("cohere2_final", None)
         payload[key] = value
         return self._save_preferences(payload)
 
@@ -7364,8 +7407,17 @@ class SpokeAppDelegate(NSObject):
                 self._menubar.set_status_text("No cloud API key configured")
             return
         logger.info("Switching Whisper backend: %s -> %s", self._whisper_backend, backend)
-        self._save_preference("whisper_backend", backend)
+        if not self._save_preference("whisper_backend", backend):
+            if self._menubar is not None:
+                self._menubar.set_status_text("Couldn't save backend selection")
+            return
         self._whisper_backend = backend
+        # execv inherits overrides. An explicit menu choice must win on relaunch.
+        os.environ.pop("SPOKE_TRANSCRIPTION_BACKEND", None)
+        if backend != "local":
+            for key in ("SPOKE_TRANSCRIPTION_MODEL", "SPOKE_WHISPER_MODEL"):
+                if os.environ.get(key) == COHERE2_MODEL:
+                    os.environ.pop(key)
         self._relaunch()
 
     def _apply_preview_backend_selection(self, backend: str) -> None:
@@ -7459,8 +7511,8 @@ class SpokeAppDelegate(NSObject):
         logger.info("Whisper cloud API key saved")
         # Auto-switch to cloud if not already on it.
         if self._whisper_backend != "cloud":
-            self._save_preference("whisper_backend", "cloud")
-            self._whisper_backend = "cloud"
+            self._apply_transcription_backend_selection("cloud")
+            return
         self._relaunch()
 
     def _get_client(
@@ -7490,6 +7542,10 @@ class SpokeAppDelegate(NSObject):
         api_key: str = "",
         timeout: float | None = None,
     ):
+        if model_id == COHERE2_MODEL:
+            if whisper_url:
+                raise ValueError("Cohere 2 requires the local transcription backend")
+            return Cohere2Client()
         if whisper_url:
             logger.info("Using remote transcription: %s (%s)", whisper_url, model_id)
             kwargs = {}
@@ -8279,7 +8335,7 @@ class SpokeAppDelegate(NSObject):
         return any(
             model_id
             and not model_id.startswith("Qwen/")
-            and model_id not in {_PARAKEET_MODEL_ID, _WHISPER_CPP_COREML_MODEL_ID}
+            and model_id not in {COHERE2_MODEL, _PARAKEET_MODEL_ID, _WHISPER_CPP_COREML_MODEL_ID}
             for model_id in model_ids
         )
 
@@ -8707,6 +8763,8 @@ class SpokeAppDelegate(NSObject):
             return WhisperCppCoreMLClient.available()
         if model_id == _NEMOTRON_CPU_MODEL_ID:
             return NemotronCPUClient.available()
+        if model_id == COHERE2_MODEL:
+            return Cohere2Client.available()
         return True
 
     def _quit(self) -> None:
